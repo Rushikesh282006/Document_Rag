@@ -1,6 +1,6 @@
 from typing import List, Optional
 import uuid
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class QueryRequest(BaseModel):
@@ -11,6 +11,14 @@ class QueryRequest(BaseModel):
     )
     top_k: int = Field(default=5, ge=1, le=20, description="Number of context chunks to retrieve.")
     stream: bool = Field(default=True, description="Whether to stream response tokens via Server-Sent Events (SSE).")
+
+    @field_validator("query")
+    @classmethod
+    def validate_non_empty_query(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Query must not be empty or whitespace-only.")
+        return stripped
 
 
 class Citation(BaseModel):

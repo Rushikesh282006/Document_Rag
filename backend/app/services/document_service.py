@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -36,7 +37,8 @@ class DocumentProcessingService:
         """Extract text from PDF file preserving 1-indexed page numbers."""
         path = Path(file_path)
         if not path.is_file():
-            raise FileNotFoundError(f"File not found at: {file_path}")
+            logger.error("Document source file missing on disk: %s", file_path)
+            raise FileNotFoundError("Document file could not be accessed.")
 
         reader = PdfReader(str(path))
         pages_content: List[Tuple[str, int]] = []
@@ -100,8 +102,8 @@ class DocumentProcessingService:
                 await session.commit()
                 logger.info(f"Started processing document {doc_uuid} ({document.filename})")
 
-                # 2. Extract PDF text per page
-                pages_data = self.extract_pdf_pages(document.file_path)
+                # 2. Extract PDF text per page (offloaded from event loop)
+                pages_data = await asyncio.to_thread(self.extract_pdf_pages, document.file_path)
                 if not pages_data:
                     document.status = DocumentStatus.FAILED
                     document.error_message = "No readable text found in document."
@@ -109,19 +111,21 @@ class DocumentProcessingService:
                     logger.warning(f"No text extracted for document {doc_uuid}")
                     return
 
-                # 3. Chunk text content
-                chunks_data = self.chunk_extracted_content(pages_data, document.filename)
+                # 3. Chunk text content (offloaded from event loop)
+                chunks_data = await asyncio.to_thread(
+                    self.chunk_extracted_content, pages_data, document.filename
+                )
                 if not chunks_data:
                     document.status = DocumentStatus.FAILED
                     document.error_message = "Text chunking produced zero segments."
                     await session.commit()
                     return
 
-                # 4. Generate embeddings
+                # 4. Generate embeddings (offloaded from event loop)
                 logger.info(f"Generating embeddings for {len(chunks_data)} chunks...")
                 embedding_service = EmbeddingService()
                 texts = [c["content"] for c in chunks_data]
-                embeddings = embedding_service.generate_embeddings(texts)
+                embeddings = await embedding_service.agenerate_embeddings(texts)
 
                 # 5. Persist document chunks
                 chunk_records: List[DocumentChunk] = []
@@ -147,17 +151,22 @@ class DocumentProcessingService:
                 logger.info(f"Successfully processed and embedded document {doc_uuid} ({len(chunk_records)} chunks)")
 
             except Exception as exc:
-                logger.exception(f"Error occurred while processing document {doc_uuid}: {exc}")
+                logger.exception("Error occurred while processing document %s", doc_uuid)
                 await session.rollback()
 
-                # Record failure on document
+                # Record sanitized failure on document (never expose internal paths/stack details)
+                safe_error = (
+                    "Document file could not be accessed."
+                    if isinstance(exc, FileNotFoundError)
+                    else "Document processing failed."
+                )
                 async with AsyncWorkerSessionLocal() as err_session:
                     err_stmt = select(Document).where(Document.id == doc_uuid)
                     err_res = await err_session.execute(err_stmt)
                     doc_to_fail = err_res.scalar_one_or_none()
                     if doc_to_fail:
                         doc_to_fail.status = DocumentStatus.FAILED
-                        doc_to_fail.error_message = str(exc)
+                        doc_to_fail.error_message = safe_error
                         await err_session.commit()
                 raise exc
 

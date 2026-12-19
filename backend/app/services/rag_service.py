@@ -163,7 +163,9 @@ class RAGService:
             done_payload = json.dumps({"status": "completed"})
             yield f"event: end\ndata: {done_payload}\n\n"
 
-        except Exception as exc:
-            logger.exception(f"Error streaming RAG response: {exc}")
-            err_payload = json.dumps({"error": str(exc)})
+        except Exception:
+            logger.exception("Error streaming RAG response for user %s", user_id)
+            err_payload = json.dumps(
+                {"error": "An internal error occurred while generating the response."}
+            )
             yield f"event: error\ndata: {err_payload}\n\n"

@@ -14,7 +14,6 @@ class DocumentResponse(DocumentBase):
 
     id: uuid.UUID
     user_id: uuid.UUID
-    file_path: str
     status: DocumentStatus
     error_message: Optional[str] = None
     created_at: datetime

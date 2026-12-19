@@ -24,6 +24,8 @@ def create_access_token(
     subject: Union[str, Any],
     expires_delta: Optional[timedelta] = None,
     extra_claims: Optional[dict[str, Any]] = None,
+    secret_key: Optional[str] = None,
+    algorithm: Optional[str] = None,
 ) -> str:
     """Generate a signed JWT access token."""
     now = datetime.now(timezone.utc)
@@ -42,19 +44,23 @@ def create_access_token(
 
     encoded_jwt = jwt.encode(
         to_encode,
-        settings.SECRET_KEY,
-        algorithm=settings.ALGORITHM,
+        secret_key or settings.SECRET_KEY,
+        algorithm=algorithm or settings.ALGORITHM,
     )
     return encoded_jwt
 
 
-def decode_access_token(token: str) -> Optional[dict[str, Any]]:
+def decode_access_token(
+    token: str,
+    secret_key: Optional[str] = None,
+    algorithm: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
     """Decode and validate a JWT access token."""
     try:
         payload = jwt.decode(
             token,
-            settings.SECRET_KEY,
-            algorithms=[settings.ALGORITHM],
+            secret_key or settings.SECRET_KEY,
+            algorithms=[algorithm or settings.ALGORITHM],
         )
         return payload
     except jwt.PyJWTError:

@@ -13,6 +13,8 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
+from pypdf import PdfReader
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,6 +30,20 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB limit
+PDF_MAGIC_BYTES = b"%PDF-"
+ALLOWED_PDF_CONTENT_TYPES = {
+    "application/pdf",
+    "application/x-pdf",
+    "application/octet-stream",
+    "",
+}
+
+
+def _validate_pdf_structure(file_path: Path) -> None:
+    """Validate that the uploaded file is a readable, non-empty PDF document."""
+    reader = PdfReader(str(file_path))
+    if len(reader.pages) == 0:
+        raise ValueError("PDF document contains no pages.")
 
 
 @router.post(
@@ -45,26 +61,61 @@ async def upload_document(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="PDF file to ingest"),
 ) -> UploadResponse:
-    # 1. Validation
+    # 1. Validation (filename extension & declared content-type)
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Only PDF files (.pdf) are supported.",
         )
 
+    content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if content_type not in ALLOWED_PDF_CONTENT_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid content type for PDF upload.",
+        )
+
     # 2. Prepare user storage directory
-    user_storage_dir = Path(settings.UPLOAD_DIR) / str(current_user.id)
+    user_storage_dir = (Path(settings.UPLOAD_DIR) / str(current_user.id)).resolve()
     user_storage_dir.mkdir(parents=True, exist_ok=True)
 
     file_uuid = uuid.uuid4()
-    safe_filename = Path(file.filename).name
+    safe_filename = Path(file.filename.replace("\\", "/")).name
+    if not safe_filename or safe_filename in (".", ".."):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename.",
+        )
     saved_file_name = f"{file_uuid}_{safe_filename}"
-    saved_file_path = user_storage_dir / saved_file_name
+    saved_file_path = (user_storage_dir / saved_file_name).resolve()
+    if not saved_file_path.is_relative_to(user_storage_dir):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid filename.",
+        )
 
-    # 3. Stream file to disk asynchronously without blocking the event loop
-    file_size = 0
+    # 3. Validate PDF header signature & stream file to disk enforcing max size
+    first_chunk = await file.read(1024 * 1024)
+    if not first_chunk:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The uploaded file is empty.",
+        )
+    if not first_chunk.startswith(PDF_MAGIC_BYTES):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid PDF file signature.",
+        )
+    if len(first_chunk) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds maximum allowed size of {MAX_FILE_SIZE_BYTES // (1024 * 1024)}MB.",
+        )
+
+    file_size = len(first_chunk)
     try:
         with open(saved_file_path, "wb") as buffer:
+            buffer.write(first_chunk)
             while chunk := await file.read(1024 * 1024):  # 1MB chunks
                 file_size += len(chunk)
                 if file_size > MAX_FILE_SIZE_BYTES:
@@ -79,20 +130,24 @@ async def upload_document(
                 buffer.write(chunk)
     except HTTPException:
         raise
-    except Exception as exc:
+    except Exception:
+        logger.exception("Failed to save uploaded file for user %s", current_user.id)
         if saved_file_path.exists():
             saved_file_path.unlink()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to save file: {str(exc)}",
+            detail="Failed to save uploaded file.",
         )
 
-    if file_size == 0:
+    # 3b. Verify structural PDF integrity so malformed/corrupt files are rejected upfront
+    try:
+        await run_in_threadpool(_validate_pdf_structure, saved_file_path)
+    except Exception:
         if saved_file_path.exists():
             saved_file_path.unlink()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="The uploaded file is empty.",
+            detail="Malformed or corrupted PDF file.",
         )
 
     # 4. Record Document in DB
@@ -115,9 +170,10 @@ async def upload_document(
         job_id = task.id
         dispatched = True
         logger.info(f"Dispatched document {document.id} to Celery worker (job: {job_id})")
-    except Exception as exc:
+    except Exception:
         logger.warning(
-            f"Celery dispatch failed ({exc}). Falling back to FastAPI BackgroundTasks for ingestion."
+            "Celery dispatch unavailable; falling back to FastAPI BackgroundTasks for document %s.",
+            document.id,
         )
 
     if not dispatched:

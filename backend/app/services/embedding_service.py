@@ -1,9 +1,20 @@
+import asyncio
 import logging
-from typing import List, Optional
+import threading
+from typing import Dict, List, Optional
 from langchain_core.embeddings import Embeddings
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+_LOCAL_MODEL_CACHE_LOCK = threading.Lock()
+_LOCAL_MODEL_CACHE: Dict[str, Embeddings] = {}
+
+
+def clear_embedding_model_cache() -> None:
+    """Clear cached local embedding model instances (primarily for tests)."""
+    with _LOCAL_MODEL_CACHE_LOCK:
+        _LOCAL_MODEL_CACHE.clear()
 
 
 class FastEmbedEmbeddings(Embeddings):
@@ -60,21 +71,27 @@ def get_embeddings_model() -> Embeddings:
 
     elif provider in ("huggingface", "hf", "fastembed", "local"):
         model_name = settings.HUGGINGFACE_EMBEDDING_MODEL or "BAAI/bge-base-en-v1.5"
-        try:
-            return FastEmbedEmbeddings(model_name=model_name)
-        except Exception as exc:
-            logger.warning(f"FastEmbed initialization error: {exc}. Trying fallback...")
+        with _LOCAL_MODEL_CACHE_LOCK:
+            cached = _LOCAL_MODEL_CACHE.get(model_name)
+            if cached is not None:
+                return cached
             try:
-                from langchain_community.embeddings import HuggingFaceEmbeddings
-                return HuggingFaceEmbeddings(
-                    model_name=model_name,
-                    model_kwargs={"device": "cpu"},
-                    encode_kwargs={"normalize_embeddings": True},
-                )
-            except Exception as e2:
-                raise RuntimeError(
-                    f"Failed to load embedding model '{model_name}': {exc}; fallback error: {e2}"
-                )
+                model: Embeddings = FastEmbedEmbeddings(model_name=model_name)
+            except Exception as exc:
+                logger.warning(f"FastEmbed initialization error: {exc}. Trying fallback...")
+                try:
+                    from langchain_community.embeddings import HuggingFaceEmbeddings
+                    model = HuggingFaceEmbeddings(
+                        model_name=model_name,
+                        model_kwargs={"device": "cpu"},
+                        encode_kwargs={"normalize_embeddings": True},
+                    )
+                except Exception as e2:
+                    raise RuntimeError(
+                        f"Failed to load embedding model '{model_name}': {exc}; fallback error: {e2}"
+                    )
+            _LOCAL_MODEL_CACHE[model_name] = model
+            return model
 
     else:
         raise ValueError(
@@ -83,20 +100,23 @@ def get_embeddings_model() -> Embeddings:
 
 
 class EmbeddingService:
-    """Service wrapping batch embedding generation with lazy model initialization."""
+    """Service wrapping batch embedding generation with thread-safe lazy initialization."""
 
     def __init__(self, embeddings_model: Optional[Embeddings] = None):
         self._model = embeddings_model
+        self._model_lock = threading.Lock()
 
     @property
     def model(self) -> Embeddings:
-        """Lazily initialize the embedding model only when required."""
+        """Lazily initialize the embedding model once in a thread-safe manner."""
         if self._model is None:
-            self._model = get_embeddings_model()
+            with self._model_lock:
+                if self._model is None:
+                    self._model = get_embeddings_model()
         return self._model
 
     def generate_embeddings(self, texts: List[str], batch_size: int = 50) -> List[List[float]]:
-        """Generate vector embeddings for a list of strings in batches."""
+        """Generate vector embeddings for a list of strings in batches (synchronous)."""
         if not texts:
             return []
 
@@ -109,5 +129,17 @@ class EmbeddingService:
         return all_embeddings
 
     def generate_query_embedding(self, query: str) -> List[float]:
-        """Generate vector embedding for a single search query."""
+        """Generate vector embedding for a single search query (synchronous)."""
         return self.model.embed_query(query)
+
+    async def agenerate_embeddings(
+        self, texts: List[str], batch_size: int = 50
+    ) -> List[List[float]]:
+        """Generate document embeddings off the asyncio event loop."""
+        if not texts:
+            return []
+        return await asyncio.to_thread(self.generate_embeddings, texts, batch_size)
+
+    async def agenerate_query_embedding(self, query: str) -> List[float]:
+        """Generate query embedding off the asyncio event loop without nested thread pools."""
+        return await asyncio.to_thread(self.generate_query_embedding, query)

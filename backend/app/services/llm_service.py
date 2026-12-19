@@ -1,6 +1,5 @@
 import logging
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_groq import ChatGroq
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -45,7 +44,7 @@ def get_llm(temperature: float = 0.2) -> BaseChatModel:
                 "GROQ_API_KEY is not configured in .env. Please set your Groq API key."
             )
         try:
-            
+            from langchain_groq import ChatGroq
             return ChatGroq(
                 model=settings.GROQ_MODEL or "llama-3.3-70b-versatile",
                 temperature=temperature,

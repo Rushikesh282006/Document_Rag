@@ -6,11 +6,13 @@ from pathlib import Path
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from slowapi.errors import RateLimitExceeded
 
 from app.api.router import api_router
-from app.core.config import settings
+from app.core.config import Settings, settings, validate_runtime_settings
 from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 
 # Setup standard logging
@@ -21,71 +23,121 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware to add security headers without buffering SSE streams."""
+
+    def __init__(self, app: ASGIApp, *, enable_hsts: bool = False) -> None:
+        self.app = app
+        self.enable_hsts = enable_hsts
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+                headers.setdefault(
+                    "Permissions-Policy",
+                    "camera=(), microphone=(), geolocation=()",
+                )
+                if self.enable_hsts:
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan context manager for startup and shutdown routines."""
     logger.info("Initializing application resources...")
-    
+
+    app_settings = getattr(app.state, "settings", settings)
+    validate_runtime_settings(app_settings)
+
     # Ensure upload directory exists
-    upload_path = Path(settings.UPLOAD_DIR)
+    upload_path = Path(app_settings.UPLOAD_DIR)
     upload_path.mkdir(parents=True, exist_ok=True)
-    
-    logger.info(f"Upload directory verified at: {upload_path.resolve()}")
-    logger.info(f"{settings.PROJECT_NAME} startup complete.")
-    
+
+    logger.info(f"{app_settings.PROJECT_NAME} startup complete.")
+
     yield
-    
+
     logger.info("Shutting down application resources...")
 
 
-def create_application() -> FastAPI:
+def create_application(app_settings: Settings = settings) -> FastAPI:
     """Application factory for FastAPI instance."""
+    validate_runtime_settings(app_settings)
+
     app = FastAPI(
-        title=settings.PROJECT_NAME,
+        title=app_settings.PROJECT_NAME,
         version="0.1.0",
-        openapi_url=f"{settings.API_V1_STR}/openapi.json",
-        docs_url=f"{settings.API_V1_STR}/docs",
-        redoc_url=f"{settings.API_V1_STR}/redoc",
+        openapi_url=f"{app_settings.API_V1_STR}/openapi.json",
+        docs_url=f"{app_settings.API_V1_STR}/docs",
+        redoc_url=f"{app_settings.API_V1_STR}/redoc",
         lifespan=lifespan,
     )
+    app.state.settings = app_settings
 
     # Rate Limiter setup
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
-    # Global unhandled exception handler to guarantee JSON error response and CORS headers
+    # Global unhandled exception handler to guarantee generic JSON 500 response and CORS headers
     @app.exception_handler(Exception)
     async def global_exception_handler(request: Request, exc: Exception):
-        logger.exception(f"Unhandled server error processing request: {exc}")
+        logger.exception(
+            "Unhandled server error processing %s %s",
+            request.method,
+            request.url.path,
+        )
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"detail": f"Internal server error: {str(exc)}"},
+            content={"detail": "Internal server error."},
         )
 
-    # Cross-Origin Resource Sharing (CORS) setup
-    raw_origins = [str(o).rstrip("/") for o in settings.BACKEND_CORS_ORIGINS] if isinstance(settings.BACKEND_CORS_ORIGINS, list) else [str(settings.BACKEND_CORS_ORIGINS).rstrip("/")]
-    has_wildcard = "*" in raw_origins or any(o == "*" for o in raw_origins)
+    # Cross-Origin Resource Sharing (CORS) setup: explicit trusted origins only, no wildcard/regex
+    allowed_origins = [
+        origin.rstrip("/")
+        for origin in app_settings.BACKEND_CORS_ORIGINS
+        if origin and origin != "*"
+    ]
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[o for o in raw_origins if o != "*"] if not has_wildcard else [],
-        allow_origin_regex=r".*",
+        allow_origins=allowed_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Origin",
+            "X-Requested-With",
+            "Cache-Control",
+        ],
     )
-
+    app.add_middleware(SecurityHeadersMiddleware, enable_hsts=app_settings.is_production)
 
     # API routers
-    app.include_router(api_router, prefix=settings.API_V1_STR)
+    app.include_router(api_router, prefix=app_settings.API_V1_STR)
 
     @app.get("/", tags=["Root"], status_code=status.HTTP_200_OK)
     async def root():
         return JSONResponse(
             content={
-                "message": f"Welcome to {settings.PROJECT_NAME}",
-                "docs": f"{settings.API_V1_STR}/docs",
-                "health": f"{settings.API_V1_STR}/health",
+                "message": f"Welcome to {app_settings.PROJECT_NAME}",
+                "docs": f"{app_settings.API_V1_STR}/docs",
+                "health": f"{app_settings.API_V1_STR}/health",
             }
         )
 

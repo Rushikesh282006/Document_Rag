@@ -1,8 +1,8 @@
 import enum
 import uuid
 from typing import TYPE_CHECKING, List, Optional, Any
-from sqlalchemy import Enum as SQLEnum, ForeignKey, Integer, String, Text, Index
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy import Computed, Enum as SQLEnum, ForeignKey, Index, Integer, String, Text, desc
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 
@@ -63,6 +63,10 @@ class Document(Base, TimestampMixin):
         passive_deletes=True,
     )
 
+    __table_args__ = (
+        Index("ix_documents_user_id_created_at_desc", "user_id", desc("created_at")),
+    )
+
     def __repr__(self) -> str:
         return f"<Document id={self.id} filename={self.filename} status={self.status}>"
 
@@ -100,6 +104,11 @@ class DocumentChunk(Base, TimestampMixin):
         Vector(settings.EMBEDDING_DIMENSION),
         nullable=True,
     )
+    search_vector: Mapped[Optional[Any]] = mapped_column(
+        TSVECTOR,
+        Computed("to_tsvector('english', coalesce(content, ''))", persisted=True),
+        nullable=True,
+    )
     chunk_metadata: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         server_default="{}",
@@ -112,6 +121,14 @@ class DocumentChunk(Base, TimestampMixin):
 
     __table_args__ = (
         Index("ix_document_chunks_user_id_doc_id", "user_id", "document_id"),
+        Index("ix_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
+        Index(
+            "ix_document_chunks_embedding_hnsw",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+            postgresql_with={"m": 16, "ef_construction": 64},
+        ),
     )
 
     def __repr__(self) -> str:

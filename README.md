@@ -613,3 +613,4 @@ This configuration:
 - **PostgreSQL**: Managed PostgreSQL with `pgvector` enabled (such as Supabase, Neon, or AWS RDS).
 - **Redis**: Managed Redis instance (Upstash, AWS ElastiCache, or Redis Cloud).
 - **Frontend**: Deploy the static Vite build output (`frontend/dist`) to Cloudflare Pages, Vercel, or Netlify.
+
