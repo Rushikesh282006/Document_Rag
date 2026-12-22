@@ -23,6 +23,7 @@ class QueryRequest(BaseModel):
 
 class Citation(BaseModel):
     document_id: uuid.UUID
+    chunk_id: Optional[uuid.UUID] = None
     filename: str
     page_number: Optional[int] = None
     content_preview: str

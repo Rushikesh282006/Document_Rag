@@ -32,17 +32,34 @@ services:
       timeout: 5s
       retries: 5
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag_migrate_prod
+    restart: "no"
+    command: alembic upgrade head
+    env_file:
+      - .env.production
+    environment:
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DEBUG=${DEBUG:-False}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set strong POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-rag_db}
+    depends_on:
+      db:
+        condition: service_healthy
+
   web:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: rag_api_prod
     restart: always
-    # Auto-run database migrations before launching production multi-worker Uvicorn
-    command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-4}"
+    # Multi-worker Uvicorn starts only after dedicated one-shot migrate completes
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-4}
     volumes:
       - upload_data:/app/uploads
+      - model_cache:/app/.cache
     ports:
       - "8000:8000"
     env_file:
@@ -54,9 +71,11 @@ services:
       - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0}
       - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0}
       - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0}
+      - FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+      - HF_HOME=/app/.cache/huggingface
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -69,6 +88,7 @@ services:
     command: celery -A app.worker.celery_app.celery_app worker --loglevel=info -c ${CELERY_CONCURRENCY:-4}
     volumes:
       - upload_data:/app/uploads
+      - model_cache:/app/.cache
     env_file:
       - .env.production
     environment:
@@ -78,9 +98,11 @@ services:
       - REDIS_URL=${REDIS_URL:-redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0}
       - CELERY_BROKER_URL=${CELERY_BROKER_URL:-redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0}
       - CELERY_RESULT_BACKEND=${CELERY_RESULT_BACKEND:-redis://:${REDIS_PASSWORD:?Set strong REDIS_PASSWORD}@redis:6379/0}
+      - FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+      - HF_HOME=/app/.cache/huggingface
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -88,3 +110,4 @@ volumes:
   postgres_data:
   redis_data:
   upload_data:
+  model_cache:

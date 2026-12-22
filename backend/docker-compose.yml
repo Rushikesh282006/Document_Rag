@@ -31,6 +31,23 @@ services:
       timeout: 5s
       retries: 5
 
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag_migrate
+    restart: "no"
+    command: alembic upgrade head
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-rag_db}
+    depends_on:
+      db:
+        condition: service_healthy
+
   web:
     build:
       context: .
@@ -41,6 +58,7 @@ services:
     volumes:
       - .:/app
       - upload_data:/app/uploads
+      - model_cache:/app/.cache
     ports:
       - "8000:8000"
     env_file:
@@ -49,9 +67,11 @@ services:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-rag_db}
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+      - HF_HOME=/app/.cache/huggingface
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -65,15 +85,18 @@ services:
     volumes:
       - .:/app
       - upload_data:/app/uploads
+      - model_cache:/app/.cache
     env_file:
       - .env
     environment:
       - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-rag_db}
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+      - HF_HOME=/app/.cache/huggingface
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
@@ -81,3 +104,4 @@ volumes:
   postgres_data:
   redis_data:
   upload_data:
+  model_cache:

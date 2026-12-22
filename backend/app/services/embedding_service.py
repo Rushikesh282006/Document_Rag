@@ -1,5 +1,8 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import inspect
 import logging
+import os
 import threading
 from typing import Dict, List, Optional
 from langchain_core.embeddings import Embeddings
@@ -9,6 +12,36 @@ logger = logging.getLogger(__name__)
 
 _LOCAL_MODEL_CACHE_LOCK = threading.Lock()
 _LOCAL_MODEL_CACHE: Dict[str, Embeddings] = {}
+_EXECUTOR_LOCK = threading.Lock()
+_EMBEDDING_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_EMBEDDING_EXECUTOR_MAX_WORKERS: Optional[int] = None
+
+
+def _get_embedding_executor(max_workers: Optional[int] = None) -> ThreadPoolExecutor:
+    """Return a bounded ThreadPoolExecutor to prevent CPU/memory oversubscription."""
+    global _EMBEDDING_EXECUTOR, _EMBEDDING_EXECUTOR_MAX_WORKERS
+    if max_workers is not None:
+        target_workers = max(1, max_workers)
+    else:
+        provider = (settings.EMBEDDING_MODEL_PROVIDER or "").lower()
+        is_local = provider in ("huggingface", "hf", "fastembed", "local")
+        cpu_cap = max(1, os.cpu_count() or 2)
+        target_workers = max(
+            1,
+            min(settings.EMBEDDING_MAX_CONCURRENCY, cpu_cap)
+            if is_local
+            else settings.EMBEDDING_MAX_CONCURRENCY,
+        )
+    with _EXECUTOR_LOCK:
+        if _EMBEDDING_EXECUTOR is None or _EMBEDDING_EXECUTOR_MAX_WORKERS != target_workers:
+            if _EMBEDDING_EXECUTOR is not None:
+                _EMBEDDING_EXECUTOR.shutdown(wait=False)
+            _EMBEDDING_EXECUTOR = ThreadPoolExecutor(
+                max_workers=target_workers,
+                thread_name_prefix="rag-embed",
+            )
+            _EMBEDDING_EXECUTOR_MAX_WORKERS = target_workers
+        return _EMBEDDING_EXECUTOR
 
 
 def clear_embedding_model_cache() -> None:
@@ -23,7 +56,11 @@ class FastEmbedEmbeddings(Embeddings):
     def __init__(self, model_name: str = "BAAI/bge-base-en-v1.5"):
         try:
             from fastembed import TextEmbedding
-            self._model = TextEmbedding(model_name=model_name)
+            kwargs: Dict[str, object] = {"model_name": model_name}
+            sig = inspect.signature(TextEmbedding.__init__)
+            if "threads" in sig.parameters:
+                kwargs["threads"] = max(1, min(settings.EMBEDDING_MAX_CONCURRENCY, os.cpu_count() or 2))
+            self._model = TextEmbedding(**kwargs)
         except Exception as exc:
             logger.error(f"Failed to initialize FastEmbed: {exc}")
             raise
@@ -130,16 +167,31 @@ class EmbeddingService:
 
     def generate_query_embedding(self, query: str) -> List[float]:
         """Generate vector embedding for a single search query (synchronous)."""
+        if not query or not query.strip():
+            raise ValueError("Query text must not be empty.")
         return self.model.embed_query(query)
 
     async def agenerate_embeddings(
         self, texts: List[str], batch_size: int = 50
     ) -> List[List[float]]:
-        """Generate document embeddings off the asyncio event loop."""
+        """Generate document embeddings off the asyncio event loop using a bounded pool."""
         if not texts:
             return []
-        return await asyncio.to_thread(self.generate_embeddings, texts, batch_size)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _get_embedding_executor(),
+            self.generate_embeddings,
+            texts,
+            batch_size,
+        )
 
     async def agenerate_query_embedding(self, query: str) -> List[float]:
-        """Generate query embedding off the asyncio event loop without nested thread pools."""
-        return await asyncio.to_thread(self.generate_query_embedding, query)
+        """Generate query embedding off the asyncio event loop using a bounded pool."""
+        if not query or not query.strip():
+            raise ValueError("Query text must not be empty.")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _get_embedding_executor(),
+            self.generate_query_embedding,
+            query,
+        )

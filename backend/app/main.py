@@ -12,7 +12,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from slowapi.errors import RateLimitExceeded
 
 from app.api.router import api_router
-from app.core.config import Settings, settings, validate_runtime_settings
+from app.core.config import (
+    Settings,
+    settings,
+    validate_provider_credentials_and_models,
+    validate_runtime_settings,
+)
 from app.core.rate_limit import limiter, rate_limit_exceeded_handler
 
 # Setup standard logging
@@ -62,6 +67,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     app_settings = getattr(app.state, "settings", settings)
     validate_runtime_settings(app_settings)
+    for provider_issue in validate_provider_credentials_and_models(app_settings):
+        logger.warning("Provider startup configuration notice: %s", provider_issue)
 
     # Ensure upload directory exists
     upload_path = Path(app_settings.UPLOAD_DIR)

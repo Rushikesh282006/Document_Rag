@@ -224,7 +224,8 @@ class Settings(BaseSettings):
     GOOGLE_API_KEY: str = Field(default="", repr=False)
     OPENAI_API_KEY: str = Field(default="", repr=False)
     GROQ_API_KEY: str = Field(default="", repr=False)
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GROQ_KEY_DEPRECATED_WARNING: bool = Field(default=False, exclude=True)
+    GROQ_MODEL: str = "openai/gpt-oss-20b"
     HUGGINGFACE_API_KEY: str = Field(default="", repr=False)
     HUGGINGFACE_EMBEDDING_MODEL: str = "BAAI/bge-base-en-v1.5"
     EMBEDDING_MODEL_PROVIDER: str = "google"
@@ -238,7 +239,35 @@ class Settings(BaseSettings):
     HNSW_EF_SEARCH: int = Field(default=100, ge=1)
     HNSW_ITERATIVE_SCAN: str = "relaxed_order"
     VECTOR_EXACT_FALLBACK_THRESHOLD: int = Field(default=500, ge=0)
+    VECTOR_FORCE_CUSTOM_PLAN: bool = True
     FTS_RANK_NORMALIZATION: int = Field(default=32, ge=0)
+    EMBEDDING_MAX_CONCURRENCY: int = Field(default=4, ge=1)
+
+    # Retrieval Confidence & Abstention (empirically calibrated for 768d cosine embeddings)
+    RETRIEVAL_ABSTENTION_ENABLED: bool = True
+    RETRIEVAL_MAX_COSINE_DISTANCE: float = Field(default=0.33, ge=0.0, le=2.0)
+    RETRIEVAL_LEXICAL_RESCUE_MAX_DISTANCE: float = Field(default=0.38, ge=0.0, le=2.0)
+    RETRIEVAL_MIN_PRIMARY_FTS_SCORE: float = Field(default=0.005, ge=0.0)
+
+    # Evidence-Grounded Verification & Optional Cross-Encoder Reranking
+    EVIDENCE_VERIFIER_ENABLED: bool = True
+    EVIDENCE_VERIFIER_TIMEOUT_SECONDS: float = Field(default=10.0, ge=0.5, le=60.0)
+    EVIDENCE_VERIFIER_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
+    EVIDENCE_VERIFIER_MAX_CHUNKS: int = Field(default=5, ge=1, le=20)
+    EVIDENCE_VERIFIER_MAX_CHARS_PER_CHUNK: int = Field(default=1200, ge=100, le=8000)
+    VERIFIER_FALLBACK_PROVIDER: str = ""
+    VERIFICATION_MODE: str = "always"
+    SELECTIVE_HIGH_CONF_MAX_COSINE_DISTANCE: float = Field(default=0.20, ge=0.0, le=2.0)
+    FASTEMBED_CACHE_PATH: str = ""
+    LOCAL_RERANKER_MAX_CONCURRENCY: int = Field(default=2, ge=1, le=16)
+    LOCAL_RERANKER_MAX_QUEUE: int = Field(default=8, ge=0, le=256)
+    LOCAL_RERANKER_QUEUE_TIMEOUT_SECONDS: float = Field(default=2.0, ge=0.05, le=30.0)
+    REMOTE_VERIFIER_MAX_CONCURRENCY: int = Field(default=8, ge=1, le=128)
+    ANSWER_LLM_TIMEOUT_SECONDS: float = Field(default=20.0, ge=1.0, le=120.0)
+    ANSWER_FAITHFULNESS_CHECK_ENABLED: bool = False
+    CROSS_ENCODER_RERANK_ENABLED: bool = False
+    CROSS_ENCODER_MIN_SCORE: float = Field(default=2.0)
+    LOCAL_CROSS_ENCODER_MIN_SCORE: float = Field(default=-5.0)
 
     @property
     def is_production(self) -> bool:
@@ -325,6 +354,57 @@ def validate_runtime_settings(cfg: Settings) -> None:
             raise ValueError(
                 "Invalid Redis configuration: disabling TLS certificate verification is not allowed."
             )
+
+    # 5. Provider identifier validation (prevents typos / invalid provider names at startup)
+    llm_provider = (cfg.LLM_MODEL_PROVIDER or "").strip().lower()
+    if llm_provider not in {"google", "openai", "groq"}:
+        raise ValueError(
+            f"Unsupported LLM_MODEL_PROVIDER '{cfg.LLM_MODEL_PROVIDER}'. Expected 'google', 'openai', or 'groq'."
+        )
+    emb_provider = (cfg.EMBEDDING_MODEL_PROVIDER or "").strip().lower()
+    if emb_provider not in {"google", "openai", "huggingface", "hf", "fastembed", "local"}:
+        raise ValueError(
+            f"Unsupported EMBEDDING_MODEL_PROVIDER '{cfg.EMBEDDING_MODEL_PROVIDER}'."
+        )
+    fb_provider = (cfg.VERIFIER_FALLBACK_PROVIDER or "").strip().lower()
+    if fb_provider and fb_provider not in {"google", "openai", "groq"}:
+        raise ValueError(
+            f"Unsupported VERIFIER_FALLBACK_PROVIDER '{cfg.VERIFIER_FALLBACK_PROVIDER}'."
+        )
+    if llm_provider == "groq" and not (cfg.GROQ_MODEL or "").strip():
+        raise ValueError("Invalid configuration: GROQ_MODEL must not be empty when LLM_MODEL_PROVIDER=groq.")
+
+
+def validate_provider_credentials_and_models(cfg: Settings) -> List[str]:
+    """Return actionable configuration warnings (never includes secret values)."""
+    issues: List[str] = []
+    llm_prov = (cfg.LLM_MODEL_PROVIDER or "").strip().lower()
+    if llm_prov == "google" and not (cfg.GOOGLE_API_KEY or "").strip():
+        issues.append("LLM_MODEL_PROVIDER=google requires GOOGLE_API_KEY.")
+    elif llm_prov == "openai" and not (cfg.OPENAI_API_KEY or "").strip():
+        issues.append("LLM_MODEL_PROVIDER=openai requires OPENAI_API_KEY.")
+    elif llm_prov == "groq":
+        if not (cfg.GROQ_API_KEY or "").strip():
+            issues.append("LLM_MODEL_PROVIDER=groq requires GROQ_API_KEY.")
+        if (cfg.GROQ_MODEL or "").strip() == "llama-3.3-70b-versatile":
+            issues.append(
+                "GROQ_MODEL='llama-3.3-70b-versatile' may not be accessible on all Groq accounts; verify via /openai/v1/models or use 'openai/gpt-oss-20b'."
+            )
+
+    emb_prov = (cfg.EMBEDDING_MODEL_PROVIDER or "").strip().lower()
+    if emb_prov == "google" and not (cfg.GOOGLE_API_KEY or "").strip():
+        issues.append("EMBEDDING_MODEL_PROVIDER=google requires GOOGLE_API_KEY.")
+    elif emb_prov == "openai" and not (cfg.OPENAI_API_KEY or "").strip():
+        issues.append("EMBEDDING_MODEL_PROVIDER=openai requires OPENAI_API_KEY.")
+
+    fb_prov = (cfg.VERIFIER_FALLBACK_PROVIDER or "").strip().lower()
+    if fb_prov == "google" and not (cfg.GOOGLE_API_KEY or "").strip():
+        issues.append("VERIFIER_FALLBACK_PROVIDER=google requires GOOGLE_API_KEY.")
+    elif fb_prov == "openai" and not (cfg.OPENAI_API_KEY or "").strip():
+        issues.append("VERIFIER_FALLBACK_PROVIDER=openai requires OPENAI_API_KEY.")
+    elif fb_prov == "groq" and not (cfg.GROQ_API_KEY or "").strip():
+        issues.append("VERIFIER_FALLBACK_PROVIDER=groq requires GROQ_API_KEY.")
+    return issues
 
 
 settings = Settings()

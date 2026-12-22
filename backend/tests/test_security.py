@@ -122,14 +122,17 @@ class TestProductionConfigValidation:
         with pytest.raises(ValueError, match="SECRET_KEY"):
             validate_runtime_settings(cfg2)
 
-    def test_development_defaults_convenient_and_support_localhost(self):
+    def test_development_defaults_convenient_and_support_localhost(self, monkeypatch):
+        monkeypatch.delenv("SECRET_KEY", raising=False)
+        monkeypatch.delenv("BACKEND_CORS_ORIGINS", raising=False)
         dev_cfg = Settings(_env_file=None, ENVIRONMENT="development", DEBUG=True)
         assert dev_cfg.is_production is False
         assert dev_cfg.SECRET_KEY == DEV_ONLY_FALLBACK_SECRET
         for origin in DEFAULT_DEV_CORS_ORIGINS:
             assert origin in dev_cfg.BACKEND_CORS_ORIGINS
 
-    def test_development_secret_consistent_across_multiple_instances(self):
+    def test_development_secret_consistent_across_multiple_instances(self, monkeypatch):
+        monkeypatch.delenv("SECRET_KEY", raising=False)
         cfg_a = Settings(_env_file=None, ENVIRONMENT="development", DEBUG=True)
         cfg_b = Settings(_env_file=None, ENVIRONMENT="development", DEBUG=True)
         assert cfg_a.SECRET_KEY == cfg_b.SECRET_KEY
@@ -683,7 +686,9 @@ class TestSecurityHeadersAndSSE:
 
 
 class TestRedisSecurityConfig:
-    def test_redis_password_consistency_and_tls_enforcement(self):
+    def test_redis_password_consistency_and_tls_enforcement(self, monkeypatch):
+        for var in ("REDIS_URL", "REDIS_TLS_URL", "CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", "REDIS_PASSWORD"):
+            monkeypatch.delenv(var, raising=False)
         cfg = Settings(
             **_valid_prod_kwargs(
                 REDIS_URL="rediss://redis.internal:6380/0",
